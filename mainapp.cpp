@@ -429,9 +429,7 @@ static AppSettings LoadAppSettings(const std::wstring& config_file) {
     s.right_enabled = (ra == L"aktif" || ra == L"true");
 
     s.left_key = ToLowerW(TrimW(get(L"sol_tus", L"f6")));
-    if (s.left_key.empty()) s.left_key = L"f6";
     s.right_key = ToLowerW(TrimW(get(L"sag_tus", L"f7")));
-    if (s.right_key.empty()) s.right_key = L"f7";
 
     s.left_cps = ClampInt(ParseIntSafe(get(L"sol_cps", L"10"), 10), MIN_CPS, MAX_CPS);
     s.right_cps = ClampInt(ParseIntSafe(get(L"sag_cps", L"10"), 10), MIN_CPS, MAX_CPS);
@@ -495,15 +493,11 @@ static std::wstring KeycodeToName(Display* d, unsigned kc) {
     case XK_Next:        return L"page_down";
     case XK_Up:          return L"up";
     case XK_Down:        return L"down";
-    case XK_Left:        return L"left";
-    case XK_Right:       return L"right";
+    case XK_Left:        return L"arrow_left";
+    case XK_Right:       return L"arrow_right";
     default: break;
     }
     return L"vk_" + std::to_wstring(kc);
-}
-
-static bool IsMouseKeyName(const std::wstring& k) {
-    return (k == L"left" || k == L"right" || k == L"middle" || k == L"x1" || k == L"x2");
 }
 
 static bool IsKeyPhysicallyDown(Display* d, unsigned kc) {
@@ -853,11 +847,11 @@ static void UnregisterWin(XWin* x) { if (x->win) g_wins.erase(x->win); }
 
 static void PumpOnce() {
     // 1) kirli pencereleri çiz
-    std::vector<XWin*> list;
-    for (auto& kv : g_wins) list.push_back(kv.second);
-    for (XWin* x : list) {
-        if (g_wins.find(x->win) == g_wins.end()) continue;
-        if (x->dirty.exchange(false)) x->DoPaint();
+    std::vector<Window> ids;
+    for (auto& kv : g_wins) ids.push_back(kv.first);
+    for (Window id : ids) {
+        auto it = g_wins.find(id);
+        if (it != g_wins.end() && it->second->dirty.exchange(false)) it->second->DoPaint();
     }
     // 2) bekleme süresi
     int timeout = 1000;
@@ -884,10 +878,12 @@ static void PumpOnce() {
     }
     // 4) zamanlayıcılar
     now = Clock::now();
-    list.clear();
-    for (auto& kv : g_wins) list.push_back(kv.second);
-    for (XWin* x : list) {
-        if (g_wins.find(x->win) == g_wins.end()) continue;
+    ids.clear();
+    for (auto& kv : g_wins) ids.push_back(kv.first);
+    for (Window id : ids) {
+        auto it = g_wins.find(id);
+        if (it == g_wins.end()) continue;
+        XWin* x = it->second;
         Clock::time_point tp;
         if (x->Deadline(tp) && tp <= now) x->OnTimer();
     }
@@ -1562,13 +1558,14 @@ public:
     }
 
     void ResetToDefaults() {
-        listening_left_.store(false);
-        listening_right_.store(false);
+        listen_side_.store(0);
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             settings_.left_key = L"f6";
             settings_.right_key = L"f7";
             settings_.hold_mode = true;
+            settings_.left_enabled = true;
+            settings_.right_enabled = true;
             settings_.left_cps = 10;
             settings_.right_cps = 10;
             settings_.left_accel = 100;
@@ -1820,12 +1817,12 @@ private:
             FONT_UI, PT(8.5), W_BOLD, COL_MUTED, AL_CENTER, AL_CENTER);
 
         {
-            bool lListen = listening_left_.load();
+            bool lListen = listen_side_.load() == 1;
             std::wstring lTxt = lListen ? T("press_key") : (snap.left_key.empty() ? T("unset") : ToUpperW(snap.left_key));
             FillRR(c, RKeyLeft(), (float)S(6), lListen ? COL_ACCENT : (hover_ == HIT_KEY_LEFT ? COL_BTN_HOVER : COL_BTN_DARK));
             DrawText(c, lTxt, RKeyLeft(), FONT_UI, PT(10.0), W_BOLD, COL_WHITE, AL_CENTER, AL_CENTER);
 
-            bool rListen = listening_right_.load();
+            bool rListen = listen_side_.load() == 2;
             std::wstring rTxt = rListen ? T("press_key") : (snap.right_key.empty() ? T("unset") : ToUpperW(snap.right_key));
             FillRR(c, RKeyRight(), (float)S(6), rListen ? COL_ACCENT : (hover_ == HIT_KEY_RIGHT ? COL_BTN_HOVER : COL_BTN_DARK));
             DrawText(c, rTxt, RKeyRight(), FONT_UI, PT(10.0), W_BOLD, COL_WHITE, AL_CENTER, AL_CENTER);
@@ -1915,7 +1912,7 @@ private:
                 Invalidate();
                 break;
             }
-            HandleClick(hv);
+            HandleClick(hv, e.xbutton.time);
             break;
         }
         case ButtonRelease:
@@ -1953,7 +1950,7 @@ private:
         quit_ = true;
     }
 
-    void HandleClick(HitId hv) {
+    void HandleClick(HitId hv, Time when) {
         switch (hv) {
         case HIT_DONATE:
             OpenUrlAsync(DONATE_URL);
@@ -2000,13 +1997,11 @@ private:
             break;
         }
         case HIT_KEY_LEFT:
-            listening_right_.store(false);
-            listening_left_.store(true);
+            StartListening(1, when);
             Invalidate();
             break;
         case HIT_KEY_RIGHT:
-            listening_left_.store(false);
-            listening_right_.store(true);
+            StartListening(2, when);
             Invalidate();
             break;
         case HIT_CPS_VAL_LEFT: {
@@ -2125,6 +2120,7 @@ private:
             std::lock_guard<std::mutex> lk(save_mtx_);
             save_dirty_ = false;
         }
+        std::lock_guard<std::mutex> wlk(write_mtx_);
         WriteIniAtomic(config_file_, snap);
     }
 
@@ -2136,6 +2132,7 @@ private:
             save_dirty_ = false;
             lk.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::lock_guard<std::mutex> wlk(write_mtx_);
             AppSettings snap;
             {
                 std::lock_guard<std::mutex> slk(state_mtx_);
@@ -2147,6 +2144,7 @@ private:
 
     // -- Tıklama durumu & global giriş dinleme ----------------------------------
     void SetLeftClicking(bool v) {
+        std::lock_guard<std::mutex> click_lk(click_mtx_);
         bool en = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2160,6 +2158,7 @@ private:
     }
 
     void SetRightClicking(bool v) {
+        std::lock_guard<std::mutex> click_lk(click_mtx_);
         bool en = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
@@ -2237,21 +2236,45 @@ private:
         if (d) XCloseDisplay(d);
     }
 
-    void OnMouseHookEvent(const std::wstring& btn, bool pressed) {
-        if (listening_left_.load() || listening_right_.load()) {
-            if (!pressed) return;
-            bool isLeft = listening_left_.exchange(false);
-            listening_right_.store(false);
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                if (isLeft) settings_.left_key = btn;
-                else settings_.right_key = btn;
-            }
-            if (isLeft) { left_vk_.store(0); SetLeftClicking(false); }
-            else { right_vk_.store(0); SetRightClicking(false); }
-            ScheduleSaveSettings();
-            Invalidate();
-            return;
+    // Dinlenen tarafi alir: 1 = sol, 2 = sag, 0 = dinlenmiyor, -1 = olayi yok say.
+    // when: farenin X sunucu zamani (klavye icin 0).
+    int TakeListening(Time when) {
+        std::lock_guard<std::mutex> lk(listen_mtx_);
+        int side = listen_side_.load();
+        if (side == 0) return 0;
+        if (when != 0) {
+            if (static_cast<int32_t>(static_cast<uint32_t>(when - listen_since_)) <= 0) return -1;
+            bound_time_ = when;
+        }
+        listen_side_.store(0);
+        return side;
+    }
+
+    void StartListening(int side, Time when) {
+        std::lock_guard<std::mutex> lk(listen_mtx_);
+        if (when == bound_time_) return;           // bu tiklama az once tus olarak atandi
+        if (listen_side_.load() == side) return;   // zaten dinliyor: sol tik atanabilsin
+        listen_since_ = when;
+        listen_side_.store(side);
+    }
+
+    void Bind(bool isLeft, const std::wstring& name) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            (isLeft ? settings_.left_key : settings_.right_key) = name;
+        }
+        if (isLeft) { left_vk_.store(0); SetLeftClicking(false); }
+        else { right_vk_.store(0); SetRightClicking(false); }
+        ScheduleSaveSettings();
+        Invalidate();
+    }
+
+    void OnMouseHookEvent(const std::wstring& btn, bool pressed, Time when) {
+        if (pressed) {
+            // Atama kutusuna yapilan tiklamanin kendisi tus olarak atanmasin
+            int side = TakeListening(when);
+            if (side < 0) return;
+            if (side > 0) { Bind(side == 1, btn); return; }
         }
 
         bool hold = true, lEn = false, rEn = false;
@@ -2275,23 +2298,6 @@ private:
     }
 
     void OnKeyHookEvent(unsigned kc, const std::wstring& kName, bool pressed) {
-        if (listening_left_.load() || listening_right_.load()) {
-            if (!pressed) return;
-            bool isLeft = listening_left_.exchange(false);
-            listening_right_.store(false);
-            std::wstring newBind = (kName == L"esc") ? L"" : kName;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                if (isLeft) settings_.left_key = newBind;
-                else settings_.right_key = newBind;
-            }
-            if (isLeft) { left_vk_.store(0); SetLeftClicking(false); }
-            else { right_vk_.store(0); SetRightClicking(false); }
-            ScheduleSaveSettings();
-            Invalidate();
-            return;
-        }
-
         if (!pressed) {
             {
                 std::lock_guard<std::mutex> lk(rep_mtx_);
@@ -2310,6 +2316,12 @@ private:
                 if (!kName.empty() && kName == rkStr) SetRightClicking(false);
             }
             return;
+        }
+
+        // Atama: birakma olaylari yukarida islendi, burada yalnizca basma var
+        {
+            int side = TakeListening(0);
+            if (side > 0) { Bind(side == 1, (kName == L"esc") ? L"" : kName); return; }
         }
 
         // Auto-repeat filtresi (300 ms)
@@ -2336,12 +2348,12 @@ private:
         }
 
         if (kName == lkStr && lEn) {
-            left_vk_.store(IsMouseKeyName(kName) ? 0 : kc);
+            left_vk_.store(kc);
             if (hold) SetLeftClicking(true);
             else SetLeftClicking(!left_clicking_.load());
         }
         if (kName == rkStr && rEn) {
-            right_vk_.store(IsMouseKeyName(kName) ? 0 : kc);
+            right_vk_.store(kc);
             if (hold) SetRightClicking(true);
             else SetRightClicking(!right_clicking_.load());
         }
@@ -2358,7 +2370,8 @@ private:
             XCloseDisplay(d);
             return;
         }
-        int maj = 2, mnr = 0;
+        // 2.2: 2.0 isteyince, bir tus basiliyken / oyun fareyi yakalayinca ham olaylar gelmez
+        int maj = 2, mnr = 2;
         if (XIQueryVersion(d, &maj, &mnr) != Success) {
             fprintf(stderr, "Quick Clicker: XInput 2 gerekli.\n");
             XCloseDisplay(d);
@@ -2413,16 +2426,19 @@ private:
                     bool injected = xtest_ids.count(re->sourceid) || xtest_ids.count(re->deviceid);
                     if (!injected) {
                         bool pressed = (et == XI_RawButtonPress);
-                        const wchar_t* nm = nullptr;
+                        std::wstring nm;
                         switch (detail) {
                         case 1: nm = L"left"; break;
                         case 2: nm = L"middle"; break;
                         case 3: nm = L"right"; break;
                         case 8: nm = L"x1"; break;
                         case 9: nm = L"x2"; break;
-                        default: break;
+                        default:
+                            // 4-7 tekerlek; 10+ bazi oyuncu farelerindeki ek yan tuslar
+                            if (detail >= 10) nm = L"mouse" + std::to_wstring(detail);
+                            break;
                         }
-                        if (nm) OnMouseHookEvent(nm, pressed);
+                        if (!nm.empty()) OnMouseHookEvent(nm, pressed, re->time);
                     }
                 }
                 XFreeEventData(d, &e.xcookie);
@@ -2441,7 +2457,10 @@ private:
 
     std::atomic<int> left_cps_{ 10 }, right_cps_{ 10 }, left_accel_{ 100 }, right_accel_{ 100 };
     std::atomic<bool> left_clicking_{ false }, right_clicking_{ false };
-    std::atomic<bool> listening_left_{ false }, listening_right_{ false };
+    std::mutex listen_mtx_;
+    std::atomic<int> listen_side_{ 0 };
+    Time listen_since_ = 0, bound_time_ = 0;
+    std::mutex click_mtx_, write_mtx_;
     std::atomic<unsigned> left_vk_{ 0 }, right_vk_{ 0 };
 
     HitId hover_ = HIT_NONE;
