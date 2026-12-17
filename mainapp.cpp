@@ -1,11 +1,12 @@
 // Quick Clicker v1.0 - Linux (X11) sürümü
-// C++17 / Xlib + XInput2 + XTest + Cairo + Pango. Windows sürümüyle aynı arayüz ve özellikler.
+// C++17 / Xlib + evdev + uinput + Cairo + Pango. Windows sürümüyle aynı arayüz ve özellikler.
 //
-// Gerekli paketler (Debian/Ubuntu):
-//   sudo apt install g++ pkg-config libx11-dev libxi-dev libxtst-dev libcairo2-dev libpango1.0-dev
-// Derleme:
-//   g++ -O2 -std=c++17 QuickClicker.cpp -o QuickClicker $(pkg-config --cflags --libs x11 xi xtst cairo pangocairo) -lpthread
-// Çalıştırma: ./QuickClicker   (X11 / Xorg oturumu gerekir; Logos/mouse.png ve Logos/mouse.ico yanında durabilir)
+// Gerekli paketler (Arch / CachyOS):
+//   sudo pacman -S --needed base-devel libx11 cairo pango
+// Derleme (bash):
+//   g++ -O2 -std=c++17 mainapp.cpp -o QuickClicker $(pkg-config --cflags --libs x11 cairo pangocairo) -lpthread
+// Girişler /dev/input'tan okunur, tıklamalar /dev/uinput ile gönderilir (X11 ve Wayland).
+// Bunun için kullanıcının bu aygıtlara erişim izni olmalıdır.
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -13,13 +14,14 @@
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
-#include <X11/extensions/XInput2.h>
-#include <X11/extensions/XTest.h>
 #include <cairo/cairo.h>
 #include <cairo/cairo-xlib.h>
 #include <pango/pangocairo.h>
 
 #include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <sys/ioctl.h>
 #include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
@@ -500,12 +502,10 @@ static std::wstring KeycodeToName(Display* d, unsigned kc) {
     return L"vk_" + std::to_wstring(kc);
 }
 
-static bool IsKeyPhysicallyDown(Display* d, unsigned kc) {
-    if (kc == 0) return true;
-    if (!d) return true;
-    char keys[32];
-    XQueryKeymap(d, keys);
-    return (keys[kc >> 3] & (1 << (kc & 7))) != 0;
+// Teşhis çıktısı: QC_DEBUG=1 ile açılır
+static bool DebugOn() {
+    static const bool on = getenv("QC_DEBUG") != nullptr;
+    return on;
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +530,35 @@ public:
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
     }
 };
+
+// Sanal fare: çekirdek düzeyinde tıklama, her pencere sisteminde geçerli
+static const char* VIRTUAL_NAME = "Quick Clicker Virtual Mouse";
+static int g_uinput = -1;
+static std::mutex g_uinput_mtx;
+
+static void Emit(int type, int code, int value) {
+    input_event e{};
+    e.type = static_cast<uint16_t>(type);
+    e.code = static_cast<uint16_t>(code);
+    e.value = value;
+    if (write(g_uinput, &e, sizeof(e)) != static_cast<ssize_t>(sizeof(e))) perror("Quick Clicker: uinput");
+}
+
+static bool OpenVirtualMouse() {
+    g_uinput = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (g_uinput < 0) return false;
+    bool ok = ioctl(g_uinput, UI_SET_EVBIT, EV_KEY) == 0 && ioctl(g_uinput, UI_SET_EVBIT, EV_REL) == 0;
+    for (int b : { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE }) ok = ok && ioctl(g_uinput, UI_SET_KEYBIT, b) == 0;
+    for (int r : { REL_X, REL_Y }) ok = ok && ioctl(g_uinput, UI_SET_RELBIT, r) == 0;
+    uinput_setup us{};
+    us.id.bustype = BUS_VIRTUAL;
+    us.id.vendor = 0x1234;
+    us.id.product = 0x5678;
+    snprintf(us.name, sizeof(us.name), "%s", VIRTUAL_NAME);
+    ok = ok && ioctl(g_uinput, UI_DEV_SETUP, &us) == 0 && ioctl(g_uinput, UI_DEV_CREATE) == 0;
+    if (!ok) { close(g_uinput); g_uinput = -1; }
+    return ok;
+}
 
 class ClickEngine {
 public:
@@ -573,17 +602,18 @@ private:
         return 1.0 + (target - 1.0) * (elapsed / ramp_sec);
     }
 
-    void SendClick() {
-        if (!dpy_) return;
-        unsigned int btn = is_right_ ? 3 : 1;
-        XTestFakeButtonEvent(dpy_, btn, True, CurrentTime);
-        XTestFakeButtonEvent(dpy_, btn, False, CurrentTime);
-        XFlush(dpy_);
+    void SendClick(double interval) {
+        if (g_uinput < 0) return;
+        int btn = is_right_ ? BTN_RIGHT : BTN_LEFT;
+        // Oyunların kaçırmaması için düğme kısa süre basılı kalır
+        useconds_t hold_us = static_cast<useconds_t>(std::min(0.010, interval * 0.4) * 1e6);
+        { std::lock_guard<std::mutex> lk(g_uinput_mtx); Emit(EV_KEY, btn, 1); Emit(EV_SYN, SYN_REPORT, 0); }
+        usleep(hold_us);
+        { std::lock_guard<std::mutex> lk(g_uinput_mtx); Emit(EV_KEY, btn, 0); Emit(EV_SYN, SYN_REPORT, 0); }
     }
 
     void Run() {
         TryRaiseThreadPriority();
-        dpy_ = XOpenDisplay(nullptr);
         PreciseWaiter waiter;
 
         constexpr double COARSE_WAIT = 0.05;
@@ -642,19 +672,17 @@ private:
                 continue;
             }
 
-            SendClick();
+            SendClick(interval);
             next_due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(interval));
 
             now = Clock::now();
             if (std::chrono::duration<double>(now - next_due).count() > interval) next_due = now;
         }
-        if (dpy_) { XCloseDisplay(dpy_); dpy_ = nullptr; }
     }
 
     bool is_right_;
     std::atomic<int>& cps_;
     std::atomic<int>& accel_;
-    Display* dpy_ = nullptr;
 
     std::mutex mtx_;
     std::condition_variable cv_;
@@ -1912,11 +1940,16 @@ private:
                 Invalidate();
                 break;
             }
-            HandleClick(hv, e.xbutton.time);
+            HandleClick(hv);
             break;
         }
         case ButtonRelease:
             if (e.xbutton.button == Button1 && drag_id_ != HIT_NONE) { drag_id_ = HIT_NONE; Invalidate(); }
+            else if (e.xbutton.button == Button1 && g_modal_depth == 0) {
+                HitId up = HitTest(e.xbutton.x, e.xbutton.y);
+                if (up == HIT_KEY_LEFT) { StartListening(1); Invalidate(); }
+                if (up == HIT_KEY_RIGHT) { StartListening(2); Invalidate(); }
+            }
             break;
         case ConfigureNotify:
             RememberPosition();
@@ -1950,7 +1983,7 @@ private:
         quit_ = true;
     }
 
-    void HandleClick(HitId hv, Time when) {
+    void HandleClick(HitId hv) {
         switch (hv) {
         case HIT_DONATE:
             OpenUrlAsync(DONATE_URL);
@@ -1997,11 +2030,9 @@ private:
             break;
         }
         case HIT_KEY_LEFT:
-            StartListening(1, when);
             Invalidate();
             break;
         case HIT_KEY_RIGHT:
-            StartListening(2, when);
             Invalidate();
             break;
         case HIT_CPS_VAL_LEFT: {
@@ -2154,7 +2185,6 @@ private:
         bool prev = left_clicking_.exchange(target);
         if (prev == target) return;
         if (left_engine_) left_engine_->SetActive(target);
-        if (target) guard_cv_.notify_one();
     }
 
     void SetRightClicking(bool v) {
@@ -2168,14 +2198,12 @@ private:
         bool prev = right_clicking_.exchange(target);
         if (prev == target) return;
         if (right_engine_) right_engine_->SetActive(target);
-        if (target) guard_cv_.notify_one();
     }
 
     void StartBackend() {
         left_engine_ = new ClickEngine(false, left_cps_, left_accel_);
         right_engine_ = new ClickEngine(true, right_cps_, right_accel_);
         save_thread_ = std::thread(&QuickClickerApp::SaveThreadProc, this);
-        guard_thread_ = std::thread(&QuickClickerApp::HoldGuardProc, this);
         hook_thread_ = std::thread(&QuickClickerApp::HookThreadProc, this);
     }
 
@@ -2185,13 +2213,6 @@ private:
 
         hook_stop_.store(true);
         if (hook_thread_.joinable()) hook_thread_.join();
-
-        {
-            std::lock_guard<std::mutex> lk(guard_mtx_);
-            guard_stop_ = true;
-        }
-        guard_cv_.notify_one();
-        if (guard_thread_.joinable()) guard_thread_.join();
 
         delete left_engine_;  left_engine_ = nullptr;
         delete right_engine_; right_engine_ = nullptr;
@@ -2210,51 +2231,11 @@ private:
         if (icon_src_) { cairo_surface_destroy(icon_src_); icon_src_ = nullptr; }
     }
 
-    void HoldGuardProc() {
-        Display* d = XOpenDisplay(nullptr);
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(guard_mtx_);
-                guard_cv_.wait_for(lk, std::chrono::milliseconds(100), [&]() {
-                    return guard_stop_ || left_clicking_.load() || right_clicking_.load();
-                    });
-                if (guard_stop_) break;
-                if (!left_clicking_.load() && !right_clicking_.load()) continue;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
-            bool hold = false;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                hold = settings_.hold_mode;
-            }
-            if (!hold) continue;
-            unsigned lvk = left_vk_.load();
-            if (left_clicking_.load() && lvk != 0 && !IsKeyPhysicallyDown(d, lvk)) SetLeftClicking(false);
-            unsigned rvk = right_vk_.load();
-            if (right_clicking_.load() && rvk != 0 && !IsKeyPhysicallyDown(d, rvk)) SetRightClicking(false);
-        }
-        if (d) XCloseDisplay(d);
-    }
+    // Dinlenen tarafi alir: 1 = sol, 2 = sag, 0 = dinlenmiyor
+    int TakeListening() { return listen_side_.exchange(0); }
 
-    // Dinlenen tarafi alir: 1 = sol, 2 = sag, 0 = dinlenmiyor, -1 = olayi yok say.
-    // when: farenin X sunucu zamani (klavye icin 0).
-    int TakeListening(Time when) {
-        std::lock_guard<std::mutex> lk(listen_mtx_);
-        int side = listen_side_.load();
-        if (side == 0) return 0;
-        if (when != 0) {
-            if (static_cast<int32_t>(static_cast<uint32_t>(when - listen_since_)) <= 0) return -1;
-            bound_time_ = when;
-        }
-        listen_side_.store(0);
-        return side;
-    }
-
-    void StartListening(int side, Time when) {
-        std::lock_guard<std::mutex> lk(listen_mtx_);
-        if (when == bound_time_) return;           // bu tiklama az once tus olarak atandi
-        if (listen_side_.load() == side) return;   // zaten dinliyor: sol tik atanabilsin
-        listen_since_ = when;
+    void StartListening(int side) {
+        if (left_press_bound_.load()) return; // bu tiklama az once tus olarak atandi
         listen_side_.store(side);
     }
 
@@ -2263,17 +2244,29 @@ private:
             std::lock_guard<std::mutex> lk(state_mtx_);
             (isLeft ? settings_.left_key : settings_.right_key) = name;
         }
-        if (isLeft) { left_vk_.store(0); SetLeftClicking(false); }
-        else { right_vk_.store(0); SetRightClicking(false); }
+        if (isLeft) SetLeftClicking(false);
+        else SetRightClicking(false);
         ScheduleSaveSettings();
         Invalidate();
     }
 
-    void OnMouseHookEvent(const std::wstring& btn, bool pressed, Time when) {
+    void LogInput(const char* kind, unsigned code, const std::wstring& name, bool pressed) {
+        if (!DebugOn()) return;
+        std::string l, r;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            l = WToUtf8(settings_.left_key);
+            r = WToUtf8(settings_.right_key);
+        }
+        fprintf(stderr, "[QC] %s kod=%u ad=%s %s | sol=%s sag=%s\n", kind, code, WToUtf8(name).c_str(),
+            pressed ? "BASILDI" : "birakildi", l.c_str(), r.c_str());
+    }
+
+    void OnMouseHookEvent(const std::wstring& btn, bool pressed) {
+        LogInput("fare", 0, btn, pressed);
         if (pressed) {
-            // Atama kutusuna yapilan tiklamanin kendisi tus olarak atanmasin
-            int side = TakeListening(when);
-            if (side < 0) return;
+            int side = TakeListening();
+            if (btn == L"left") left_press_bound_.store(side > 0);
             if (side > 0) { Bind(side == 1, btn); return; }
         }
 
@@ -2288,16 +2281,17 @@ private:
             rkStr = settings_.right_key;
         }
         if (hold) {
-            if (btn == lkStr && lEn) { left_vk_.store(0); SetLeftClicking(pressed); }
-            if (btn == rkStr && rEn) { right_vk_.store(0); SetRightClicking(pressed); }
+            if (btn == lkStr && lEn) { SetLeftClicking(pressed); }
+            if (btn == rkStr && rEn) { SetRightClicking(pressed); }
         }
         else if (pressed) {
-            if (btn == lkStr && lEn) { left_vk_.store(0); SetLeftClicking(!left_clicking_.load()); }
-            if (btn == rkStr && rEn) { right_vk_.store(0); SetRightClicking(!right_clicking_.load()); }
+            if (btn == lkStr && lEn) { SetLeftClicking(!left_clicking_.load()); }
+            if (btn == rkStr && rEn) { SetRightClicking(!right_clicking_.load()); }
         }
     }
 
     void OnKeyHookEvent(unsigned kc, const std::wstring& kName, bool pressed) {
+        LogInput("klavye", kc, kName, pressed);
         if (!pressed) {
             {
                 std::lock_guard<std::mutex> lk(rep_mtx_);
@@ -2320,7 +2314,7 @@ private:
 
         // Atama: birakma olaylari yukarida islendi, burada yalnizca basma var
         {
-            int side = TakeListening(0);
+            int side = TakeListening();
             if (side > 0) { Bind(side == 1, (kName == L"esc") ? L"" : kName); return; }
         }
 
@@ -2348,103 +2342,101 @@ private:
         }
 
         if (kName == lkStr && lEn) {
-            left_vk_.store(kc);
             if (hold) SetLeftClicking(true);
             else SetLeftClicking(!left_clicking_.load());
         }
         if (kName == rkStr && rEn) {
-            right_vk_.store(kc);
             if (hold) SetRightClicking(true);
             else SetRightClicking(!right_clicking_.load());
         }
     }
 
-    // XInput2 ham olayları: sistem genelinde klavye + fare dinleme (WH_KEYBOARD_LL / WH_MOUSE_LL karşılığı)
+    // /dev/input üzerinden sistem genelinde klavye + fare dinleme
+    static bool HasKeys(int fd) {
+        unsigned long bits = 0;
+        return ioctl(fd, EVIOCGBIT(0, sizeof(bits)), &bits) >= 0 && (bits & (1UL << EV_KEY));
+    }
+
+    void ReleaseAll() {
+        SetLeftClicking(false);
+        SetRightClicking(false);
+        std::lock_guard<std::mutex> lk(rep_mtx_);
+        key_repeat_.clear();
+    }
+
     void HookThreadProc() {
         TryRaiseThreadPriority();
-        Display* d = XOpenDisplay(nullptr);
+        Display* d = XOpenDisplay(nullptr); // yalnızca tuş adları için
         if (!d) return;
-        int xi_op = 0, ev = 0, err = 0;
-        if (!XQueryExtension(d, "XInputExtension", &xi_op, &ev, &err)) {
-            fprintf(stderr, "Quick Clicker: XInput uzantisi bulunamadi.\n");
-            XCloseDisplay(d);
-            return;
-        }
-        // 2.2: 2.0 isteyince, bir tus basiliyken / oyun fareyi yakalayinca ham olaylar gelmez
-        int maj = 2, mnr = 2;
-        if (XIQueryVersion(d, &maj, &mnr) != Success) {
-            fprintf(stderr, "Quick Clicker: XInput 2 gerekli.\n");
-            XCloseDisplay(d);
-            return;
-        }
-        Window root = DefaultRootWindow(d);
-        unsigned char mask[XIMaskLen(XI_LASTEVENT)] = {};
-        XISetMask(mask, XI_RawKeyPress);
-        XISetMask(mask, XI_RawKeyRelease);
-        XISetMask(mask, XI_RawButtonPress);
-        XISetMask(mask, XI_RawButtonRelease);
-        XIEventMask em;
-        em.deviceid = XIAllMasterDevices;
-        em.mask_len = sizeof(mask);
-        em.mask = mask;
-        XISelectEvents(d, root, &em, 1);
-        XSync(d, False);
-
-        // XTEST sanal aygıtları: kendi (ve diğer programların) enjekte ettiği fare olayları yok sayılır
-        std::set<int> xtest_ids;
-        {
-            int n = 0;
-            XIDeviceInfo* info = XIQueryDevice(d, XIAllDevices, &n);
-            for (int i = 0; i < n; ++i) {
-                if (info[i].name && strstr(info[i].name, "XTEST")) xtest_ids.insert(info[i].deviceid);
-            }
-            if (info) XIFreeDeviceInfo(info);
-        }
-
-        std::vector<std::wstring> keyNames(256);
-        std::vector<bool> keyNamed(256, false);
+        std::map<std::string, int> devs;
+        uint64_t next_scan = 0;
+        bool warned = false;
+        std::vector<pollfd> fds;
 
         while (!hook_stop_.load()) {
-            struct pollfd pfd { ConnectionNumber(d), POLLIN, 0 };
-            if (XPending(d) == 0) poll(&pfd, 1, 50);
-            while (XPending(d) > 0) {
-                XEvent e;
-                XNextEvent(d, &e);
-                if (e.type != GenericEvent || e.xcookie.extension != xi_op) continue;
-                if (!XGetEventData(d, &e.xcookie)) continue;
-                const XIRawEvent* re = reinterpret_cast<const XIRawEvent*>(e.xcookie.data);
-                int et = e.xcookie.evtype;
-                int detail = re->detail;
-                if (et == XI_RawKeyPress || et == XI_RawKeyRelease) {
-                    bool pressed = (et == XI_RawKeyPress);
-                    if (!(pressed && (re->flags & XIKeyRepeat)) && detail > 0 && detail < 256) {
-                        if (!keyNamed[detail]) { keyNames[detail] = KeycodeToName(d, static_cast<unsigned>(detail)); keyNamed[detail] = true; }
-                        OnKeyHookEvent(static_cast<unsigned>(detail), keyNames[detail], pressed);
-                    }
+            if (TickMs() >= next_scan) { // sonradan takılan aygıtlar
+                next_scan = TickMs() + 2000;
+                for (int i = 0; i < 64; ++i) {
+                    std::string path = "/dev/input/event" + std::to_string(i);
+                    if (devs.count(path)) continue;
+                    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                    if (fd < 0) continue;
+                    char name[256] = {};
+                    ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+                    if (!HasKeys(fd) || strcmp(name, VIRTUAL_NAME) == 0) { close(fd); continue; }
+                    devs[path] = fd;
+                    if (DebugOn()) fprintf(stderr, "[QC] aygit: %s (%s)\n", name, path.c_str());
                 }
-                else if (et == XI_RawButtonPress || et == XI_RawButtonRelease) {
-                    bool injected = xtest_ids.count(re->sourceid) || xtest_ids.count(re->deviceid);
-                    if (!injected) {
-                        bool pressed = (et == XI_RawButtonPress);
-                        std::wstring nm;
-                        switch (detail) {
-                        case 1: nm = L"left"; break;
-                        case 2: nm = L"middle"; break;
-                        case 3: nm = L"right"; break;
-                        case 8: nm = L"x1"; break;
-                        case 9: nm = L"x2"; break;
-                        default:
-                            // 4-7 tekerlek; 10+ bazi oyuncu farelerindeki ek yan tuslar
-                            if (detail >= 10) nm = L"mouse" + std::to_wstring(detail);
-                            break;
-                        }
-                        if (!nm.empty()) OnMouseHookEvent(nm, pressed, re->time);
-                    }
+                if (devs.empty() && !warned) {
+                    warned = true;
+                    fprintf(stderr, "Quick Clicker: /dev/input okunamiyor (izin gerekli).\n");
                 }
-                XFreeEventData(d, &e.xcookie);
+            }
+
+            fds.clear();
+            for (auto& kv : devs) fds.push_back({ kv.second, POLLIN, 0 });
+            poll(fds.data(), fds.size(), 50);
+
+            for (auto it = devs.begin(); it != devs.end();) {
+                input_event ev;
+                ssize_t n;
+                while ((n = read(it->second, &ev, sizeof(ev))) == static_cast<ssize_t>(sizeof(ev))) {
+                    if (ev.type == EV_SYN && ev.code == SYN_DROPPED) { ReleaseAll(); continue; }
+                    if (ev.type != EV_KEY || ev.value == 2) continue; // 2 = otomatik tekrar
+                    HandleInput(d, ev.code, ev.value == 1);
+                }
+                if (n < 0 && errno != EAGAIN && errno != EINTR) { // aygıt çıkarıldı
+                    close(it->second);
+                    it = devs.erase(it);
+                    ReleaseAll();
+                }
+                else ++it;
             }
         }
+        for (auto& kv : devs) close(kv.second);
         XCloseDisplay(d);
+    }
+
+    void HandleInput(Display* d, unsigned code, bool pressed) {
+        if (code >= BTN_MISC && code < KEY_OK) { // düğmeler
+            const wchar_t* nm = nullptr;
+            switch (code) {
+            case BTN_LEFT:    nm = L"left"; break;
+            case BTN_RIGHT:   nm = L"right"; break;
+            case BTN_MIDDLE:  nm = L"middle"; break;
+            case BTN_SIDE:    nm = L"x1"; break;
+            case BTN_EXTRA:   nm = L"x2"; break;
+            case BTN_FORWARD: nm = L"mouse10"; break;
+            case BTN_BACK:    nm = L"mouse11"; break;
+            case BTN_TASK:    nm = L"mouse12"; break;
+            default: break;
+            }
+            if (nm) OnMouseHookEvent(nm, pressed);
+            return;
+        }
+        unsigned kc = code + 8; // X tuş kodu
+        std::wstring name = kc < 256 ? KeycodeToName(d, kc) : L"vk_" + std::to_wstring(kc);
+        OnKeyHookEvent(kc, name, pressed);
     }
 
     // Durum
@@ -2457,11 +2449,9 @@ private:
 
     std::atomic<int> left_cps_{ 10 }, right_cps_{ 10 }, left_accel_{ 100 }, right_accel_{ 100 };
     std::atomic<bool> left_clicking_{ false }, right_clicking_{ false };
-    std::mutex listen_mtx_;
     std::atomic<int> listen_side_{ 0 };
-    Time listen_since_ = 0, bound_time_ = 0;
+    std::atomic<bool> left_press_bound_{ false };
     std::mutex click_mtx_, write_mtx_;
-    std::atomic<unsigned> left_vk_{ 0 }, right_vk_{ 0 };
 
     HitId hover_ = HIT_NONE;
     HitId drag_id_ = HIT_NONE;
@@ -2489,11 +2479,6 @@ private:
     std::condition_variable save_cv_;
     bool save_dirty_ = false, save_stop_ = false;
     std::thread save_thread_;
-
-    std::mutex guard_mtx_;
-    std::condition_variable guard_cv_;
-    bool guard_stop_ = false;
-    std::thread guard_thread_;
 
     std::atomic<bool> hook_stop_{ false };
     std::thread hook_thread_;
@@ -2802,9 +2787,8 @@ int main() {
     signal(SIGTERM, OnSignal);
     signal(SIGPIPE, SIG_IGN);
 
-    int ev = 0, er = 0;
-    if (!XTestQueryExtension(G.dpy, &ev, &er, &ev, &er)) {
-        fprintf(stderr, "Quick Clicker: XTest uzantisi yok, tiklama gonderilemez.\n");
+    if (!OpenVirtualMouse()) {
+        fprintf(stderr, "Quick Clicker: /dev/uinput acilamadi (izin gerekli), tiklama gonderilemez.\n");
     }
 
     TuneProcess();
@@ -2817,6 +2801,7 @@ int main() {
         g_app = nullptr;
     }
 
+    if (g_uinput >= 0) { ioctl(g_uinput, UI_DEV_DESTROY); close(g_uinput); }
     if (G.wakefd >= 0) close(G.wakefd);
     XCloseDisplay(G.dpy);
     return exitCode;
