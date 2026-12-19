@@ -7,6 +7,9 @@
 //   g++ -O2 -std=c++17 mainapp.cpp -o QuickClicker $(pkg-config --cflags --libs x11 cairo pangocairo) -lpthread
 // Girişler /dev/input'tan okunur, tıklamalar /dev/uinput ile gönderilir (X11 ve Wayland).
 // Bunun için kullanıcının bu aygıtlara erişim izni olmalıdır.
+// Yoğun sistemde gecikmemesi için her derlemeden sonra:
+//   sudo setcap cap_sys_nice,cap_ipc_lock+ep ./QuickClicker
+// Hepsi tek komutta: bash calistir.sh
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -29,6 +32,8 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -514,7 +519,13 @@ static bool DebugOn() {
 static void TryRaiseThreadPriority() {
     sched_param sp{};
     sp.sched_priority = 1;
-    pthread_setschedparam(pthread_self(), SCHED_RR, &sp); // yetki yoksa sessizce başarısız olur
+    static std::atomic<bool> warned{ false };
+    // yetki ister: calistir.sh bunu setcap ile verir
+    if (sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &sp) != 0) {
+        if (!warned.exchange(true))
+            fprintf(stderr, "Quick Clicker: yuksek oncelik ALINAMADI (setcap gerekli).\n");
+    }
+    else if (DebugOn()) fprintf(stderr, "[QC] yuksek oncelik acik\n");
 }
 
 class PreciseWaiter {
@@ -559,6 +570,35 @@ static bool OpenVirtualMouse() {
     if (!ok) { close(g_uinput); g_uinput = -1; }
     return ok;
 }
+
+// Ham /dev/input'ta masaüstünün uyguladığı temas sekmesi süzgeci yoktur.
+// Bırakma HOLD_MS bekletilir; bu sürede aynı tuş yine basılırsa ikisi de yok sayılır.
+// Zamanlar çekirdek olay zamanıdır, sistem yoğunken de doğru kalır.
+class ReleaseFilter {
+public:
+    static constexpr uint64_t HOLD_MS = 100;
+    // false: kisa kopmaydi, basma iletilmesin
+    bool Press(unsigned code) { return pending_.erase(code) == 0; }
+    void Release(unsigned code, uint64_t when) { pending_[code] = when + HOLD_MS; }
+    // suresi dolan birakmalar
+    std::vector<unsigned> Due(uint64_t now) {
+        std::vector<unsigned> out;
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->second <= now) { out.push_back(it->first); it = pending_.erase(it); }
+            else ++it;
+        }
+        return out;
+    }
+    int Timeout(uint64_t now, int longest) const {
+        for (const auto& kv : pending_) {
+            int left = kv.second > now ? static_cast<int>(kv.second - now) : 0;
+            longest = std::min(longest, left);
+        }
+        return longest;
+    }
+private:
+    std::map<unsigned, uint64_t> pending_;
+};
 
 class ClickEngine {
 public:
@@ -606,7 +646,7 @@ private:
         if (g_uinput < 0) return;
         int btn = is_right_ ? BTN_RIGHT : BTN_LEFT;
         // Oyunların kaçırmaması için düğme kısa süre basılı kalır
-        useconds_t hold_us = static_cast<useconds_t>(std::min(0.010, interval * 0.4) * 1e6);
+        useconds_t hold_us = static_cast<useconds_t>(std::min(0.040, interval * 0.5) * 1e6);
         { std::lock_guard<std::mutex> lk(g_uinput_mtx); Emit(EV_KEY, btn, 1); Emit(EV_SYN, SYN_REPORT, 0); }
         usleep(hold_us);
         { std::lock_guard<std::mutex> lk(g_uinput_mtx); Emit(EV_KEY, btn, 0); Emit(EV_SYN, SYN_REPORT, 0); }
@@ -614,6 +654,7 @@ private:
 
     void Run() {
         TryRaiseThreadPriority();
+        prctl(PR_SET_TIMERSLACK, 1UL); // uyku sonrasi gecikme payi ~50 us -> ~0
         PreciseWaiter waiter;
 
         constexpr double COARSE_WAIT = 0.05;
@@ -621,6 +662,10 @@ private:
         Clock::time_point next_due{};
         Clock::time_point ramp_start{};
         bool ramping = false;
+        Clock::time_point last_click{};
+        double click_interval = 0.0;
+        Clock::time_point stat_start{};
+        int stat_count = 0;
 
         while (true) {
             bool act = false;
@@ -629,11 +674,13 @@ private:
                 while (!active_ && !stopped_) {
                     ramping = false;
                     last_interval = 0.0;
+                    last_click = {}; stat_start = {};
                     cv_.wait(lk);
                 }
                 if (stopped_) break;
                 if (ramp_reset_) {
                     ramp_reset_ = false;
+                    last_click = {}; stat_start = {};
                     ramping = false;
                     last_interval = 0.0;
                 }
@@ -672,7 +719,30 @@ private:
                 continue;
             }
 
+            auto click_at = Clock::now();
+            if (last_click != Clock::time_point{}) {
+                double gap = std::chrono::duration<double>(click_at - last_click).count();
+                if (gap > std::max(interval, click_interval) + 0.1)
+                    fprintf(stderr, "[QC %llu] GECIKME: %s tiklama %d ms gecikti\n",
+                        static_cast<unsigned long long>(TickMs() % 10000000), is_right_ ? "sag" : "sol",
+                        static_cast<int>((gap - interval) * 1000));
+            }
+            last_click = click_at;
+            click_interval = interval;
             SendClick(interval);
+            if (DebugOn()) { // saniyede gercekte kac tik gittigi
+                if (stat_start == Clock::time_point{}) { stat_start = click_at; stat_count = 0; }
+                else {
+                    ++stat_count;
+                    double el = std::chrono::duration<double>(click_at - stat_start).count();
+                    if (el >= 1.0) {
+                        fprintf(stderr, "[QC %llu] %s: hedef=%d gercek=%.1f tik/sn\n",
+                            static_cast<unsigned long long>(TickMs() % 10000000), is_right_ ? "sag" : "sol",
+                            static_cast<int>(target), stat_count / el);
+                        stat_start = click_at; stat_count = 0;
+                    }
+                }
+            }
             next_due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(interval));
 
             now = Clock::now();
@@ -1418,15 +1488,22 @@ private:
         return 0;
     }
 
+    bool Deadline(Clock::time_point& tp) override { tp = close_due_; return leaving_; }
+    void OnTimer() override { done_ = true; }
+
     void OnEvent(XEvent& e) override {
         switch (e.type) {
         case Expose: if (e.xexpose.count == 0) dirty.store(true); break;
         case MotionNotify: {
+            leaving_ = e.xmotion.x < 0 || e.xmotion.y < 0 || e.xmotion.x >= w || e.xmotion.y >= h;
+            if (leaving_) close_due_ = Clock::now() + std::chrono::milliseconds(1500);
             int hv = HitItem(e.xmotion.x, e.xmotion.y);
             if (hv != hover_) { hover_ = hv; Invalidate(); }
             break;
         }
         case LeaveNotify:
+            leaving_ = true;
+            close_due_ = Clock::now() + std::chrono::milliseconds(1500);
             if (hover_ != 0) { hover_ = 0; Invalidate(); }
             break;
         case ButtonPress: {
@@ -1497,7 +1574,8 @@ private:
     }
 
     int hover_ = 0, choice_ = 0;
-    bool done_ = false, grabbed_ = false;
+    bool done_ = false, grabbed_ = false, leaving_ = false;
+    Clock::time_point close_due_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1565,7 +1643,7 @@ public:
         XFlush(G.dpy);
 
         StartBackend();
-        std::thread([]() { std::this_thread::sleep_for(std::chrono::seconds(2)); TrimMemory(); }).detach();
+        std::thread([]() { std::this_thread::sleep_for(std::chrono::seconds(2)); TrimMemory(); mlockall(MCL_CURRENT | MCL_ONFAULT); }).detach();
         return true;
     }
 
@@ -1614,6 +1692,7 @@ public:
     ~QuickClickerApp() { Shutdown(); }
 
     // Tepsi olayları
+    void TrayAt(int x, int y) { tray_x_ = x; tray_y_ = y; }
     void TrayDoubleClick() { tray_due_set_ = false; RestoreFromTray(); }
     void TraySingleClick() { tray_due_ = Clock::now() + std::chrono::milliseconds(230); tray_due_set_ = true; }
     void TrayRightClick() { tray_due_set_ = false; ShowTrayMenu(); }
@@ -1932,6 +2011,7 @@ private:
             break;
         case ButtonPress: {
             if (g_modal_depth > 0 || e.xbutton.button != Button1) break;
+            if (left_clicking_.load()) break; // kendi urettigimiz tiklamalar
             int x = e.xbutton.x, y = e.xbutton.y;
             HitId hv = HitTest(x, y);
             if (hv == HIT_SLIDER_CPS_LEFT || hv == HIT_SLIDER_CPS_RIGHT || hv == HIT_SLIDER_ACCEL_LEFT || hv == HIT_SLIDER_ACCEL_RIGHT) {
@@ -1945,7 +2025,7 @@ private:
         }
         case ButtonRelease:
             if (e.xbutton.button == Button1 && drag_id_ != HIT_NONE) { drag_id_ = HIT_NONE; Invalidate(); }
-            else if (e.xbutton.button == Button1 && g_modal_depth == 0) {
+            else if (e.xbutton.button == Button1 && g_modal_depth == 0 && !left_clicking_.load()) {
                 HitId up = HitTest(e.xbutton.x, e.xbutton.y);
                 if (up == HIT_KEY_LEFT) { StartListening(1); Invalidate(); }
                 if (up == HIT_KEY_RIGHT) { StartListening(2); Invalidate(); }
@@ -2095,8 +2175,12 @@ private:
 
     void ShowTrayMenu() {
         if (g_modal_depth > 0) return;
-        Window rr, cc; int rx = 0, ry = 0, wx, wy; unsigned int mask;
-        XQueryPointer(G.dpy, G.root, &rr, &cc, &rx, &ry, &wx, &wy, &mask);
+        // Wayland'de imlec konumu sorgulanamaz; simgeye gelen tiklamanin konumu kullanilir
+        int rx = tray_x_, ry = tray_y_;
+        int sw = DisplayWidth(G.dpy, G.scr), sh = DisplayHeight(G.dpy, G.scr);
+        bool at_panel = (ry > sh - 100 && ry <= sh) || (ry > 0 && ry < 100);
+        if (!at_panel) { rx = sw - S(10); ry = sh - S(48); } // guvenli yer: sag alt
+        if (DebugOn()) fprintf(stderr, "[QC] tepsi tiklama=%d,%d ekran=%dx%d menu=%d,%d\n", tray_x_, tray_y_, sw, sh, rx, ry);
         int ch = TrayMenuPopup::Show(rx, ry);
         if (ch == 1) RestoreFromTray();
         else if (ch == 2) OpenUrlAsync(OFFICIAL_URL);
@@ -2184,6 +2268,7 @@ private:
         bool target = v && en;
         bool prev = left_clicking_.exchange(target);
         if (prev == target) return;
+        if (DebugOn()) fprintf(stderr, "[QC %llu] sol tiklama %s\n", static_cast<unsigned long long>(TickMs() % 10000000), target ? "BASLADI" : "DURDU");
         if (left_engine_) left_engine_->SetActive(target);
     }
 
@@ -2197,7 +2282,17 @@ private:
         bool target = v && en;
         bool prev = right_clicking_.exchange(target);
         if (prev == target) return;
+        if (DebugOn()) fprintf(stderr, "[QC %llu] sag tiklama %s\n", static_cast<unsigned long long>(TickMs() % 10000000), target ? "BASLADI" : "DURDU");
         if (right_engine_) right_engine_->SetActive(target);
+    }
+
+    void Toggle(bool left) {
+        uint64_t now = TickMs();
+        uint64_t& last = last_toggle_[left ? 0 : 1];
+        if (now - last < 50) return;
+        last = now;
+        if (left) SetLeftClicking(!left_clicking_.load());
+        else SetRightClicking(!right_clicking_.load());
     }
 
     void StartBackend() {
@@ -2246,6 +2341,7 @@ private:
         }
         if (isLeft) SetLeftClicking(false);
         else SetRightClicking(false);
+        if (DebugOn()) fprintf(stderr, "[QC] atandi: %s=%s\n", isLeft ? "sol" : "sag", WToUtf8(name).c_str());
         ScheduleSaveSettings();
         Invalidate();
     }
@@ -2257,8 +2353,11 @@ private:
             std::lock_guard<std::mutex> lk(state_mtx_);
             l = WToUtf8(settings_.left_key);
             r = WToUtf8(settings_.right_key);
+            // yazdiklarin loga girmesin
+            if (name != settings_.left_key && name != settings_.right_key) return;
         }
-        fprintf(stderr, "[QC] %s kod=%u ad=%s %s | sol=%s sag=%s\n", kind, code, WToUtf8(name).c_str(),
+        fprintf(stderr, "[QC %llu] %s kod=%u ad=%s %s | sol=%s sag=%s\n",
+            static_cast<unsigned long long>(TickMs() % 10000000), kind, code, WToUtf8(name).c_str(),
             pressed ? "BASILDI" : "birakildi", l.c_str(), r.c_str());
     }
 
@@ -2285,8 +2384,8 @@ private:
             if (btn == rkStr && rEn) { SetRightClicking(pressed); }
         }
         else if (pressed) {
-            if (btn == lkStr && lEn) { SetLeftClicking(!left_clicking_.load()); }
-            if (btn == rkStr && rEn) { SetRightClicking(!right_clicking_.load()); }
+            if (btn == lkStr && lEn) { Toggle(true); }
+            if (btn == rkStr && rEn) { Toggle(false); }
         }
     }
 
@@ -2343,11 +2442,11 @@ private:
 
         if (kName == lkStr && lEn) {
             if (hold) SetLeftClicking(true);
-            else SetLeftClicking(!left_clicking_.load());
+            else Toggle(true);
         }
         if (kName == rkStr && rEn) {
             if (hold) SetRightClicking(true);
-            else SetRightClicking(!right_clicking_.load());
+            else Toggle(false);
         }
     }
 
@@ -2357,11 +2456,18 @@ private:
         return ioctl(fd, EVIOCGBIT(0, sizeof(bits)), &bits) >= 0 && (bits & (1UL << EV_KEY));
     }
 
-    void ReleaseAll() {
-        SetLeftClicking(false);
-        SetRightClicking(false);
-        std::lock_guard<std::mutex> lk(rep_mtx_);
-        key_repeat_.clear();
+    // Çekirdek yalnızca tuş olaylarını göndersin: fare hareketi tamponu taşırmaz
+    static void ConfigureDevice(int fd) {
+        unsigned char types[(EV_CNT + 7) / 8] = {};
+        types[EV_SYN / 8] |= 1 << (EV_SYN % 8);
+        types[EV_KEY / 8] |= 1 << (EV_KEY % 8);
+        input_mask m{};
+        m.type = 0; // olay turu maskesi
+        m.codes_size = sizeof(types);
+        m.codes_ptr = reinterpret_cast<uintptr_t>(types);
+        ioctl(fd, EVIOCSMASK, &m);
+        int clk = CLOCK_MONOTONIC;
+        ioctl(fd, EVIOCSCLOCKID, &clk);
     }
 
     void HookThreadProc() {
@@ -2369,9 +2475,39 @@ private:
         Display* d = XOpenDisplay(nullptr); // yalnızca tuş adları için
         if (!d) return;
         std::map<std::string, int> devs;
+        std::map<int, std::set<unsigned>> held; // aygit -> basili tus kodlari
+        ReleaseFilter filter;
         uint64_t next_scan = 0;
         bool warned = false;
         std::vector<pollfd> fds;
+
+        bool started = false;
+
+        auto deliver_due = [&](uint64_t now) {
+            for (unsigned code : filter.Due(now)) HandleInput(d, code, false);
+        };
+        auto feed = [&](std::set<unsigned>& down, unsigned code, bool pressed, uint64_t when) {
+            deliver_due(when);
+            if (pressed) {
+                down.insert(code);
+                if (filter.Press(code)) HandleInput(d, code, true);
+                else if (DebugOn()) fprintf(stderr, "[QC] kisa kopma yok sayildi, kod=%u\n", code);
+            }
+            else {
+                down.erase(code);
+                filter.Release(code, when);
+            }
+        };
+
+        // cekirdegin bildirdigi gercek durum ile bizimkini esitle
+        auto resync = [&](int fd, std::set<unsigned>& down) {
+            unsigned char keys[KEY_MAX / 8 + 1] = {};
+            if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) return;
+            for (unsigned code = 1; code < KEY_MAX; ++code) {
+                bool is_down = (keys[code / 8] & (1 << (code % 8))) != 0;
+                if (is_down != (down.count(code) > 0)) feed(down, code, is_down, TickMs());
+            }
+        };
 
         while (!hook_stop_.load()) {
             if (TickMs() >= next_scan) { // sonradan takılan aygıtlar
@@ -2384,7 +2520,9 @@ private:
                     char name[256] = {};
                     ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
                     if (!HasKeys(fd) || strcmp(name, VIRTUAL_NAME) == 0) { close(fd); continue; }
+                    ConfigureDevice(fd);
                     devs[path] = fd;
+                    if (started) resync(fd, held[fd]);
                     if (DebugOn()) fprintf(stderr, "[QC] aygit: %s (%s)\n", name, path.c_str());
                 }
                 if (devs.empty() && !warned) {
@@ -2393,25 +2531,36 @@ private:
                 }
             }
 
+            started = true;
+
             fds.clear();
             for (auto& kv : devs) fds.push_back({ kv.second, POLLIN, 0 });
-            poll(fds.data(), fds.size(), 50);
+            poll(fds.data(), fds.size(), filter.Timeout(TickMs(), 50));
 
             for (auto it = devs.begin(); it != devs.end();) {
+                const int fd = it->second;
+                std::set<unsigned>& down = held[fd];
                 input_event ev;
                 ssize_t n;
-                while ((n = read(it->second, &ev, sizeof(ev))) == static_cast<ssize_t>(sizeof(ev))) {
-                    if (ev.type == EV_SYN && ev.code == SYN_DROPPED) { ReleaseAll(); continue; }
+                while ((n = read(fd, &ev, sizeof(ev))) == static_cast<ssize_t>(sizeof(ev))) {
+                    uint64_t now = TickMs();
+                    uint64_t when = static_cast<uint64_t>(ev.input_event_sec) * 1000u + ev.input_event_usec / 1000;
+                    if (when > now + 1000 || when + 10000 < now) when = now;
+                    if (ev.type == EV_SYN && ev.code == SYN_DROPPED) { resync(fd, down); continue; }
                     if (ev.type != EV_KEY || ev.value == 2) continue; // 2 = otomatik tekrar
-                    HandleInput(d, ev.code, ev.value == 1);
+                    feed(down, ev.code, ev.value == 1, when);
                 }
                 if (n < 0 && errno != EAGAIN && errno != EINTR) { // aygıt çıkarıldı
-                    close(it->second);
+                    if (DebugOn()) fprintf(stderr, "[QC] aygit KOPTU: %s\n", it->first.c_str());
+                    for (unsigned code : down) filter.Release(code, TickMs());
+                    held.erase(fd);
+                    close(fd);
                     it = devs.erase(it);
-                    ReleaseAll();
+                    next_scan = TickMs() + 100;
                 }
                 else ++it;
             }
+            deliver_due(TickMs());
         }
         for (auto& kv : devs) close(kv.second);
         XCloseDisplay(d);
@@ -2451,6 +2600,7 @@ private:
     std::atomic<bool> left_clicking_{ false }, right_clicking_{ false };
     std::atomic<int> listen_side_{ 0 };
     std::atomic<bool> left_press_bound_{ false };
+    uint64_t last_toggle_[2] = { 0, 0 }; // yalnizca dinleme is parcacigi
     std::mutex click_mtx_, write_mtx_;
 
     HitId hover_ = HIT_NONE;
@@ -2460,6 +2610,7 @@ private:
     bool quit_ = false;
     bool mapped_ = false, minimized_ = false;
 
+    int tray_x_ = 0, tray_y_ = 0;
     bool tray_due_set_ = false;
     Clock::time_point tray_due_{};
     bool posfix_set_ = false;
@@ -2538,6 +2689,7 @@ void TrayIcon::OnEvent(XEvent& e) {
         }
         break;
     case ButtonRelease:
+        app_->TrayAt(e.xbutton.x_root, e.xbutton.y_root);
         if (e.xbutton.button == Button1) { last_release_ = TickMs(); app_->TraySingleClick(); }
         else if (e.xbutton.button == Button3) app_->TrayRightClick();
         break;
